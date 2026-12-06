@@ -1,6 +1,6 @@
 {
   "name": "@c9up/warden-darwin-x64",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "The darwin-x64 native engine of @c9up/warden, installed by it as an optional dependency.",
   "os": [
     "darwin"

@@ -1,6 +1,6 @@
 {
   "name": "@c9up/warden",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "Warden — Authentication & authorization for the Ream framework",
   "license": "MIT",
   "type": "module",
@@ -83,11 +83,11 @@
     "@c9up/flare": "^0.1.0"
   },
   "optionalDependencies": {
-    "@c9up/warden-linux-x64-gnu": "0.2.8",
-    "@c9up/warden-linux-arm64-gnu": "0.2.8",
-    "@c9up/warden-darwin-x64": "0.2.8",
-    "@c9up/warden-darwin-arm64": "0.2.8",
-    "@c9up/warden-win32-x64-msvc": "0.2.8"
+    "@c9up/warden-linux-x64-gnu": "0.2.9",
+    "@c9up/warden-linux-arm64-gnu": "0.2.9",
+    "@c9up/warden-darwin-x64": "0.2.9",
+    "@c9up/warden-darwin-arm64": "0.2.9",
+    "@c9up/warden-win32-x64-msvc": "0.2.9"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",

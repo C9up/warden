@@ -1,6 +1,6 @@
 {
   "name": "@c9up/warden-linux-arm64-gnu",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "The linux-arm64-gnu native engine of @c9up/warden, installed by it as an optional dependency.",
   "os": [
     "linux"

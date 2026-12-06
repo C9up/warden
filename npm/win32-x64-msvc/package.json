@@ -1,6 +1,6 @@
 {
   "name": "@c9up/warden-win32-x64-msvc",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "The win32-x64-msvc native engine of @c9up/warden, installed by it as an optional dependency.",
   "os": [
     "win32"
