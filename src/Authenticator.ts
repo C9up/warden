@@ -1018,7 +1018,8 @@ export class Authenticator {
 			// for first.
 			const winner = viaGuard ?? guardName;
 			// The AdonisJS payload. On the remember-me path, the token is the
-			// recycled one; an ordinary session sign-in carries none.
+			// recycled one; an ordinary session sign-in carries none. An
+			// access-tokens sign-in carries the token it was made with.
 			this.#auth.emitAuthEvent(
 				`${this.#auth.eventPrefixFor(winner)}:authentication_succeeded`,
 				{
@@ -1026,6 +1027,7 @@ export class Authenticator {
 					guardName: winner,
 					user: result.user,
 					...this.#sessionFields(winner, { sessionId, rememberMeToken }),
+					...this.#accessTokenFields(winner, result.user),
 				},
 			);
 			return result.user;
@@ -1075,6 +1077,24 @@ export class Authenticator {
 	): Record<string, unknown> {
 		return this.#auth.eventPrefixFor(guardName) === "session_auth"
 			? fields
+			: {};
+	}
+
+	/**
+	 * The field only the access-tokens driver's success carries (AdonisJS
+	 * `access_tokens_auth:authentication_succeeded`): the verified token, so an
+	 * audit listener can tell which token made the request. It is the stored
+	 * record a verification returns: it holds the hash, never the secret, so a
+	 * listener that serializes or logs it does not log the credential.
+	 */
+	#accessTokenFields(
+		guardName: string,
+		user: UserPayload,
+	): Record<string, unknown> {
+		const token = user.currentAccessToken;
+		return token !== undefined &&
+			this.#auth.eventPrefixFor(guardName) === "access_tokens_auth"
+			? { token }
 			: {};
 	}
 
