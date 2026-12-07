@@ -14,6 +14,7 @@ import {
 	E_WARDEN_STRATEGY_NOT_FOUND,
 } from "./errors.js";
 import type { WardenContext } from "./middleware.js";
+import type { RememberMeToken } from "./RememberMeToken.js";
 import { MemoryRightsStore } from "./rights/MemoryRightsStore.js";
 import {
 	narrowToAccessToken,
@@ -529,6 +530,7 @@ export class AuthManager {
 		session: SessionStore,
 		strategyName?: string,
 		state?: SessionGuardState,
+		event?: { ctx?: WardenContext; rememberMeToken?: RememberMeToken },
 	): Promise<void> {
 		const strategy = this.getStrategy(strategyName);
 		if (!isLoginCapable(strategy)) {
@@ -542,15 +544,23 @@ export class AuthManager {
 			);
 		}
 		const prefix = authEventPrefix(strategy.name);
+		// The AdonisJS payloads. `ctx` and the minted token come from the
+		// request-bound caller (`ctx.auth.use(guard).login()`); a direct call
+		// without them reports neither.
 		this.#emit(`${prefix}:login_attempted`, {
+			ctx: event?.ctx,
 			guardName: strategyName ?? this.#default,
 			user,
 		});
 		await strategy.login(user, session, state);
 		this.#emit(`${prefix}:login_succeeded`, {
+			ctx: event?.ctx,
 			guardName: strategyName ?? this.#default,
 			user,
-			sessionId: undefined,
+			// Read after login() rotated it: the id the signed-in session lives
+			// under, as upstream reports.
+			sessionId: session.sessionId,
+			rememberMeToken: event?.rememberMeToken,
 		});
 	}
 
@@ -565,7 +575,11 @@ export class AuthManager {
 		cookieValue: unknown,
 		strategyName?: string,
 		state?: SessionGuardState,
-	): Promise<{ user: UserPayload; cookieValue: string } | null> {
+	): Promise<{
+		user: UserPayload;
+		cookieValue: string;
+		rememberMeToken?: RememberMeToken;
+	} | null> {
 		const strategy = this.getStrategy(strategyName);
 		if (!isRememberMeCapable(strategy)) {
 			throw Object.assign(
@@ -595,6 +609,7 @@ export class AuthManager {
 		session: SessionStore,
 		strategyName?: string,
 		state?: SessionGuardState,
+		event?: { ctx?: WardenContext; user?: UserPayload },
 	): Promise<void> {
 		const strategy = this.getStrategy(strategyName);
 		if (!isLoginCapable(strategy)) {
@@ -602,11 +617,15 @@ export class AuthManager {
 				`Auth strategy '${strategyName ?? this.#default}' does not support session logout.`,
 			]);
 		}
+		// Captured before logout() rotates it: the id of the session that
+		// ended, the one the authentication events of this sign-in reported.
+		const sessionId = session.sessionId;
 		await strategy.logout(session, state);
 		this.#emit(`${authEventPrefix(strategy.name)}:logged_out`, {
+			ctx: event?.ctx,
 			guardName: strategyName ?? this.#default,
-			user: null,
-			error: null,
+			user: event?.user ?? null,
+			sessionId,
 		});
 	}
 }
@@ -617,7 +636,11 @@ interface RememberMeCapable {
 	authenticateViaRememberMeToken(
 		cookieValue: unknown,
 		state?: SessionGuardState,
-	): Promise<{ user: UserPayload; cookieValue: string } | null>;
+	): Promise<{
+		user: UserPayload;
+		cookieValue: string;
+		rememberMeToken?: RememberMeToken;
+	} | null>;
 }
 
 /**

@@ -124,6 +124,11 @@ export interface MintedRememberMeToken {
 	stored: StoredRememberMeToken;
 	/** Goes in the cookie. Never persisted. */
 	value: string;
+	/**
+	 * The same token as an object, its `value` wrapped in {@link Secret}: what
+	 * `session_auth:login_succeeded` carries, as upstream's event does.
+	 */
+	token: RememberMeToken;
 }
 
 /**
@@ -140,16 +145,18 @@ export function mintRememberMeToken(
 	const identifier = randomBytes(16).toString("hex");
 	const secret = randomBytes(secretLength).toString("base64url");
 	const now = Date.now();
+	const stored: StoredRememberMeToken = {
+		identifier,
+		tokenableId: userId,
+		hash: hashSecret(secret),
+		createdAt: now,
+		updatedAt: now,
+		expiresAt: now + ageSeconds * 1000,
+	};
 	return {
-		stored: {
-			identifier,
-			tokenableId: userId,
-			hash: hashSecret(secret),
-			createdAt: now,
-			updatedAt: now,
-			expiresAt: now + ageSeconds * 1000,
-		},
+		stored,
 		value: encodeTokenValue(identifier, secret),
+		token: RememberMeToken.fromStored(stored, new Secret(secret)),
 	};
 }
 
@@ -171,7 +178,15 @@ export async function verifyAndRecycleRememberMeToken(
 	cookieValue: unknown,
 	ageSeconds: number,
 	secretLength = DEFAULT_SECRET_LENGTH,
-): Promise<{ userId: string | number; value: string } | null> {
+): Promise<{
+	userId: string | number;
+	value: string;
+	/**
+	 * The RECYCLED token -- new hash, expiry and secret, never the one just
+	 * consumed: what `session_auth:authentication_succeeded` carries.
+	 */
+	token: RememberMeToken;
+} | null> {
 	const decoded = decodeTokenValue(cookieValue);
 	if (!decoded) return null;
 
@@ -191,11 +206,13 @@ export async function verifyAndRecycleRememberMeToken(
 	}
 
 	const secret = randomBytes(secretLength).toString("base64url");
-	const expiresAt = Date.now() + ageSeconds * 1000;
+	const now = Date.now();
+	const expiresAt = now + ageSeconds * 1000;
+	const hash = hashSecret(secret);
 	const recycled = await driver.update(
 		stored.identifier,
 		stored.hash,
-		hashSecret(secret),
+		hash,
 		expiresAt,
 	);
 	// Another request holding the same cookie rotated it first: this one is
@@ -205,6 +222,10 @@ export async function verifyAndRecycleRememberMeToken(
 	return {
 		userId: stored.tokenableId,
 		value: encodeTokenValue(stored.identifier, secret),
+		token: RememberMeToken.fromStored(
+			{ ...stored, hash, updatedAt: now, expiresAt },
+			new Secret(secret),
+		),
 	};
 }
 
@@ -349,8 +370,15 @@ export class RememberMeToken {
 		}
 	}
 
-	/** Build one from a stored row, whose timestamps are epoch milliseconds. */
-	static fromStored(stored: StoredRememberMeToken): RememberMeToken {
+	/**
+	 * Build one from a stored row, whose timestamps are epoch milliseconds.
+	 * `secret` is given only for a token just minted or recycled: it becomes
+	 * the redacted `value`, as on upstream's tokens.
+	 */
+	static fromStored(
+		stored: StoredRememberMeToken,
+		secret?: Secret<string>,
+	): RememberMeToken {
 		return new RememberMeToken({
 			identifier: stored.identifier,
 			tokenableId: stored.tokenableId,
@@ -358,6 +386,7 @@ export class RememberMeToken {
 			createdAt: new Date(stored.createdAt),
 			updatedAt: new Date(stored.updatedAt),
 			expiresAt: new Date(stored.expiresAt),
+			secret,
 		});
 	}
 

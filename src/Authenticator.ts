@@ -37,6 +37,7 @@ import {
 	E_WARDEN_STRATEGY_HAS_NO_CLIENT,
 } from "./errors.js";
 import type { WardenContext } from "./middleware.js";
+import type { RememberMeToken } from "./RememberMeToken.js";
 import type { Scope } from "./rights/types.js";
 import { sanitizePayload } from "./sanitize.js";
 import {
@@ -86,10 +87,20 @@ function strategyOrUndefined(
  */
 interface RememberMeIssuer {
 	issueRememberMeToken(user: UserPayload): Promise<string | null>;
+	/**
+	 * The minted token as an object, for `session_auth:login_succeeded`.
+	 * Optional: a guard without it is sent only the value, and its event
+	 * carries no token.
+	 */
+	createRememberMeToken?(user: UserPayload): Promise<RememberMeToken | null>;
 	authenticateViaRememberMeToken(
 		cookieValue: unknown,
 		state?: SessionGuardState,
-	): Promise<{ user: UserPayload; cookieValue: string } | null>;
+	): Promise<{
+		user: UserPayload;
+		cookieValue: string;
+		rememberMeToken?: RememberMeToken;
+	} | null>;
 	seatSession(user: UserPayload, session: SessionStore): void;
 	revokeRememberMeToken(cookieValue: unknown): Promise<void>;
 	readonly rememberMeCookieName: string;
@@ -544,7 +555,9 @@ export class GuardAccessor {
 	 * session, so a stolen copy stops working the moment the real user comes
 	 * back, and the rest of the request sees an ordinary signed-in user.
 	 */
-	async tryRememberMeCookie(): Promise<UserPayload | undefined> {
+	async tryRememberMeCookie(): Promise<
+		{ user: UserPayload; rememberMeToken?: RememberMeToken } | undefined
+	> {
 		const read = this.#ctx.request.encryptedCookie;
 		const write = this.#ctx.response.encryptedCookie;
 		const session = this.#ctx.session;
@@ -581,7 +594,8 @@ export class GuardAccessor {
 		// report, and what an app checks before letting someone change an email
 		// or spend money.
 		strategy.seatSession(user, session);
-		return user;
+		// The recycled token, never the consumed one, for the event.
+		return { user, rememberMeToken: revived.rememberMeToken };
 	}
 
 	/**
@@ -598,7 +612,10 @@ export class GuardAccessor {
 		const issued = remember ? await this.#issueRememberMe(user) : undefined;
 		if (!remember) this.#clearRememberMe();
 		try {
-			await this.#auth.login(user, session, this.#name, this.#state);
+			await this.#auth.login(user, session, this.#name, this.#state, {
+				ctx: this.#ctx,
+				rememberMeToken: issued?.token,
+			});
 		} catch (err) {
 			// The token is minted and the cookie sent before the session is
 			// seated — upstream's order, and it has to be, because the cookie
@@ -613,7 +630,7 @@ export class GuardAccessor {
 			// and its value reached the wire, where it may have been captured
 			// — a proxy log, an already-flushed response. Revoking the row is
 			// what makes a failed sign-in leave nothing usable behind.
-			if (issued !== undefined) await this.#revokeRememberMe(issued);
+			if (issued !== undefined) await this.#revokeRememberMe(issued.value);
 			throw err;
 		}
 	}
@@ -633,9 +650,12 @@ export class GuardAccessor {
 	 * Mint the token and put it in the browser, or say why it cannot.
 	 *
 	 * Returns the minted value so a failure further along can revoke it: a
-	 * persisted token nobody can reach is still a credential.
+	 * persisted token nobody can reach is still a credential. And the token
+	 * object when the guard builds one, for the login event.
 	 */
-	async #issueRememberMe(user: UserPayload): Promise<string> {
+	async #issueRememberMe(
+		user: UserPayload,
+	): Promise<{ value: string; token?: RememberMeToken }> {
 		const strategy = strategyOrUndefined(this.#auth, this.#name);
 		if (!strategy || !isRememberMeIssuer(strategy)) {
 			throw Object.assign(
@@ -647,7 +667,14 @@ export class GuardAccessor {
 				},
 			);
 		}
-		const value = await strategy.issueRememberMeToken(user);
+		const token =
+			typeof strategy.createRememberMeToken === "function"
+				? await strategy.createRememberMeToken(user)
+				: undefined;
+		const value =
+			token === undefined
+				? await strategy.issueRememberMeToken(user)
+				: (token?.value?.release() ?? null);
 		if (value === null) {
 			throw Object.assign(
 				new E_WARDEN_REMEMBER_ME_UNAVAILABLE([
@@ -682,7 +709,7 @@ export class GuardAccessor {
 			await strategy.revokeRememberMeToken(value).catch(() => undefined);
 			throw err;
 		}
-		return value;
+		return { value, token: token ?? undefined };
 	}
 
 	/** Drop whatever remember-me cookie the browser is still holding. */
@@ -761,7 +788,10 @@ export class GuardAccessor {
 			// while the session is being ended; it is rethrown below.
 			revocation.catch(() => undefined);
 		}
-		await this.#auth.logout(session, this.#name, this.#state);
+		await this.#auth.logout(session, this.#name, this.#state, {
+			ctx: this.#ctx,
+			user: this.user,
+		});
 		await revocation;
 	}
 
@@ -934,12 +964,20 @@ export class Authenticator {
 		const names =
 			guards && guards.length > 0 ? guards : [this.#auth.defaultStrategyName];
 		const guardName = names[0] ?? this.#auth.defaultStrategyName;
+		// Captured before any guard runs, as upstream does: a remember-me
+		// revival rotates the id, and the attempt, its success or its failure
+		// all report the id the request came in with, so they correlate.
+		const sessionId = this.#ctx.session?.sessionId;
 		// Namespaced by the guard's driver, as AdonisJS does: `session_auth:*`,
 		// `access_tokens_auth:*`, `basic_auth:*`. An app auditing session logins
 		// must not be told about bearer-token traffic under the same name.
 		this.#auth.emitAuthEvent(
 			`${this.#auth.eventPrefixFor(guardName)}:authentication_attempted`,
-			{ guardName },
+			{
+				ctx: this.#ctx,
+				guardName,
+				...this.#sessionFields(guardName, { sessionId }),
+			},
 		);
 		const creds = extractCredentials(this.#ctx, this.#auth);
 		// Same rule as the loop above: a session guard is one that verifies from
@@ -960,12 +998,14 @@ export class Authenticator {
 
 		// No credential answered, but the browser may still hold a remember-me
 		// cookie — that is what "keep me signed in" means, and nothing read it.
+		let rememberMeToken: RememberMeToken | undefined;
 		if (!result?.authenticated && hasSessionStrategy) {
 			for (const name of names) {
-				const user = await this.use(name).tryRememberMeCookie();
-				if (user) {
-					result = { authenticated: true, user };
+				const revived = await this.use(name).tryRememberMeCookie();
+				if (revived) {
+					result = { authenticated: true, user: revived.user };
 					viaGuard = name;
+					rememberMeToken = revived.rememberMeToken;
 					break;
 				}
 			}
@@ -977,9 +1017,16 @@ export class Authenticator {
 			// The guard that actually answered names the event, not the one asked
 			// for first.
 			const winner = viaGuard ?? guardName;
+			// The AdonisJS payload. On the remember-me path, the token is the
+			// recycled one; an ordinary session sign-in carries none.
 			this.#auth.emitAuthEvent(
 				`${this.#auth.eventPrefixFor(winner)}:authentication_succeeded`,
-				{ guardName: winner, user: result.user, sessionId: undefined },
+				{
+					ctx: this.#ctx,
+					guardName: winner,
+					user: result.user,
+					...this.#sessionFields(winner, { sessionId, rememberMeToken }),
+				},
 			);
 			return result.user;
 		}
@@ -1004,9 +1051,31 @@ export class Authenticator {
 		);
 		this.#auth.emitAuthEvent(
 			`${this.#auth.eventPrefixFor(guardName)}:authentication_failed`,
-			{ guardName, error: failure },
+			{
+				ctx: this.#ctx,
+				guardName,
+				error: failure,
+				...this.#sessionFields(guardName, { sessionId }),
+			},
 		);
 		throw failure;
+	}
+
+	/**
+	 * The fields only the session driver's events carry (AdonisJS
+	 * `session_auth:*`): the session id, and on a success the remember-me
+	 * token. The other drivers' events have neither.
+	 */
+	#sessionFields(
+		guardName: string,
+		fields: {
+			sessionId: string | undefined;
+			rememberMeToken?: RememberMeToken;
+		},
+	): Record<string, unknown> {
+		return this.#auth.eventPrefixFor(guardName) === "session_auth"
+			? fields
+			: {};
 	}
 
 	/** Return the authenticated user or throw `E_UNAUTHORIZED_ACCESS`. */

@@ -17,13 +17,21 @@ import type {
 import { E_WARDEN_INVALID_CONFIG, E_WARDEN_USE_LOGIN } from "../errors.js";
 import {
 	decodeTokenValue,
+	type MintedRememberMeToken,
 	mintRememberMeToken,
+	type RememberMeToken,
 	type RememberMeTokenDriver,
 	verifyAndRecycleRememberMeToken,
 } from "../RememberMeToken.js";
 import type { TokenBlacklist } from "../TokenBlacklist.js";
 
 export interface SessionStore {
+	/**
+	 * The session's id, reported on the `session_auth:*` events (AdonisJS
+	 * `sessionId`). Ream's `Session` carries it; a store that leaves it out
+	 * reports none.
+	 */
+	readonly sessionId?: string;
 	get(key: string): unknown;
 	/**
 	 * Write a value. Named `put` to match the AdonisJS `Session` API (and Ream's
@@ -220,11 +228,26 @@ export class SessionStrategy implements AuthStrategy {
 	 * must set. `null` when the feature is not wired.
 	 */
 	async issueRememberMeToken(user: UserPayload): Promise<string | null> {
+		return (await this.#mint(user))?.value ?? null;
+	}
+
+	/**
+	 * Mint and persist a remember-me token for `user`, as an object (AdonisJS
+	 * `createRememberToken`): its `value` is the cookie value wrapped in a
+	 * redacting `Secret`. `null` when the feature is not wired.
+	 */
+	async createRememberMeToken(
+		user: UserPayload,
+	): Promise<RememberMeToken | null> {
+		return (await this.#mint(user))?.token ?? null;
+	}
+
+	async #mint(user: UserPayload): Promise<MintedRememberMeToken | null> {
 		const driver = this.#config.rememberMeTokens;
 		if (!driver) return null;
 		const minted = mintRememberMeToken(user.id, this.#rememberMeAge());
 		await driver.create(minted.stored);
-		return minted.value;
+		return minted;
 	}
 
 	/**
@@ -234,11 +257,18 @@ export class SessionStrategy implements AuthStrategy {
 	 * The user is re-read through `findUser`, never trusted from the token — a
 	 * token outlives the row it points at, and a deleted or disabled account
 	 * must not walk back in through a cookie.
+	 *
+	 * `rememberMeToken` is the recycled token, never the consumed one: what
+	 * `session_auth:authentication_succeeded` reports.
 	 */
 	async authenticateViaRememberMeToken(
 		cookieValue: unknown,
 		state?: SessionGuardState,
-	): Promise<{ user: UserPayload; cookieValue: string } | null> {
+	): Promise<{
+		user: UserPayload;
+		cookieValue: string;
+		rememberMeToken: RememberMeToken;
+	} | null> {
 		const driver = this.#config.rememberMeTokens;
 		if (!driver) return null;
 		if (state) state.attemptedViaRemember = true;
@@ -257,7 +287,11 @@ export class SessionStrategy implements AuthStrategy {
 		// A revived session has not stepped up (seatSession forgets the marker
 		// too): `findUser`'s own `mfa` field must not satisfy `@RequireMfa()`
 		// on the request the cookie was replayed on.
-		return { user: { ...user, mfa: false }, cookieValue: recycled.value };
+		return {
+			user: { ...user, mfa: false },
+			cookieValue: recycled.value,
+			rememberMeToken: recycled.token,
+		};
 	}
 
 	/**
