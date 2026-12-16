@@ -362,8 +362,38 @@ export interface WebauthnConfig {
 	 * for strong MFA / sensitive passkeys — the ceremony then requests UV AND
 	 * the server rejects an assertion whose authenticator-data UV flag is unset
 	 * (a mere user-presence touch no longer satisfies the check).
+	 *
+	 * A usernameless authentication (`startAuthentication()` with no user) is
+	 * the whole sign-in, so it always requires UV whatever this says: with
+	 * presence alone, a touch on a stolen security key was a login.
+	 * @simplewebauthn/server requires UV by default on every ceremony; warden
+	 * keeps `"preferred"` as the default for a passkey used as a SECOND factor
+	 * (after a password), where the password is the knowledge factor, and
+	 * returns `userVerified` so the caller can still demand it.
 	 */
 	userVerification?: UserVerificationRequirement;
+}
+
+/** What the authenticator data says about the user and the credential. */
+export interface WebauthnVerification {
+	/** UV flag: a PIN or biometric was checked, not only a touch. */
+	userVerified: boolean;
+	/** `"multiDevice"` when the credential may be synced (BE flag). */
+	credentialDeviceType: "singleDevice" | "multiDevice";
+	/** BS flag: the credential is currently backed up. */
+	credentialBackedUp: boolean;
+}
+
+/** `finishRegistration` result; the verification fields come with success. */
+export interface WebauthnRegistrationResult
+	extends Partial<WebauthnVerification> {
+	verified: boolean;
+}
+
+/** `finishAuthentication` result; `userId` and the rest come with success. */
+export interface WebauthnAuthenticationResult
+	extends WebauthnRegistrationResult {
+	userId?: string;
 }
 
 export interface WebauthnUser {
@@ -458,7 +488,7 @@ export class WebauthnProvider {
 		state: string,
 		userId: string,
 		response: RegistrationResponseJSON,
-	): Promise<{ verified: boolean }> {
+	): Promise<WebauthnRegistrationResult> {
 		const ceremony = await this.#challenges.take(state);
 		if (!ceremony) {
 			return { verified: false };
@@ -506,7 +536,10 @@ export class WebauthnProvider {
 			if (!Buffer.isBuffer(authDataRaw)) return null;
 			const authData = parseAuthenticatorData(authDataRaw);
 			if (
-				!this.#validAuthenticator(authData) ||
+				!this.#validAuthenticator(
+					authData,
+					this.#userVerification === "required",
+				) ||
 				!authData.cosePublicKey ||
 				!authData.cosePublicKeyBytes ||
 				!authData.credentialId
@@ -521,6 +554,7 @@ export class WebauthnProvider {
 				publicKeyBytes: authData.cosePublicKeyBytes,
 				signCount: authData.signCount,
 				alg: coseToKeyObject(authData.cosePublicKey).alg,
+				verification: verificationOf(authData.flags),
 			};
 		});
 		// The algorithms offered to the browser are a requirement, not a hint:
@@ -554,12 +588,14 @@ export class WebauthnProvider {
 			}
 			throw error;
 		}
-		return { verified: true };
+		return { verified: true, ...parsed.verification };
 	}
 
 	/**
 	 * Begin authentication. Pass `userId` to restrict to that user's passkeys
-	 * (2FA step); omit it for a usernameless / discoverable-credential sign-in.
+	 * (2FA step); omit it for a usernameless / discoverable-credential sign-in,
+	 * which always requests and requires user verification (see
+	 * `WebauthnConfig.userVerification`).
 	 */
 	async startAuthentication(
 		userId?: string,
@@ -570,7 +606,8 @@ export class WebauthnProvider {
 			challenge,
 			timeout: this.#timeout,
 			rpId: this.#rpID,
-			userVerification: this.#userVerification,
+			userVerification:
+				userId === undefined ? "required" : this.#userVerification,
 			allowCredentials: userId
 				? allow.map((c) => ({
 						id: c.id,
@@ -599,7 +636,7 @@ export class WebauthnProvider {
 	async finishAuthentication(
 		state: string,
 		response: AuthenticationResponseJSON,
-	): Promise<{ verified: boolean; userId?: string }> {
+	): Promise<WebauthnAuthenticationResult> {
 		const ceremony = await this.#challenges.take(state);
 		// A registration state does not sign anyone in: the kind is the
 		// server's record of what it started, the client-written `type` is not.
@@ -637,7 +674,11 @@ export class WebauthnProvider {
 				response.response.authenticatorData,
 			);
 			const authData = parseAuthenticatorData(authDataRaw);
-			if (!this.#validAuthenticator(authData)) return null;
+			// No user named means the passkey IS the sign-in: presence alone
+			// would let a touch on a stolen key log in.
+			const requireUv =
+				this.#userVerification === "required" || ceremony.userId === undefined;
+			if (!this.#validAuthenticator(authData, requireUv)) return null;
 
 			// Signed payload = authenticatorData ‖ SHA-256(clientDataJSON).
 			const clientHash = sha256(
@@ -689,7 +730,11 @@ export class WebauthnProvider {
 		if (!advanced) {
 			return { verified: false };
 		}
-		return { verified: true, userId: stored.userId };
+		return {
+			verified: true,
+			userId: stored.userId,
+			...verificationOf(authData.flags),
+		};
 	}
 
 	/** Validate clientDataJSON: type, challenge match, and origin allow-list. */
@@ -724,23 +769,44 @@ export class WebauthnProvider {
 	}
 
 	/**
-	 * Validate authenticator data: rpIdHash match, mandatory user-presence, and
-	 * — when `userVerification: "required"` is configured — the user-verification
-	 * flag (PIN / biometric actually performed, not just a presence touch).
+	 * Validate authenticator data: rpIdHash match, mandatory user-presence,
+	 * coherent backup flags and — when `requireUv` — the user-verification flag
+	 * (PIN / biometric actually performed, not just a presence touch).
 	 */
-	#validAuthenticator(authData: {
-		rpIdHash: Buffer;
-		flags: { up: boolean; uv: boolean };
-	}): boolean {
+	#validAuthenticator(
+		authData: {
+			rpIdHash: Buffer;
+			flags: { up: boolean; uv: boolean; be: boolean; bs: boolean };
+		},
+		requireUv: boolean,
+	): boolean {
 		const expectedRpIdHash = sha256(Buffer.from(this.#rpID, "utf8"));
 		if (!authData.flags.up || !expectedRpIdHash.equals(authData.rpIdHash)) {
 			return false;
 		}
-		if (this.#userVerification === "required" && !authData.flags.uv) {
+		if (requireUv && !authData.flags.uv) {
+			return false;
+		}
+		// WebAuthn L3 6.1: a credential that cannot be backed up is never
+		// backed up. Both flags are reported to the caller, so a contradiction
+		// is refused rather than passed on.
+		if (authData.flags.bs && !authData.flags.be) {
 			return false;
 		}
 		return true;
 	}
+}
+
+function verificationOf(flags: {
+	uv: boolean;
+	be: boolean;
+	bs: boolean;
+}): WebauthnVerification {
+	return {
+		userVerified: flags.uv,
+		credentialDeviceType: flags.be ? "multiDevice" : "singleDevice",
+		credentialBackedUp: flags.bs,
+	};
 }
 
 function expectCoseMap(bytes: Buffer): CborMap {

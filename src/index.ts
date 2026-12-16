@@ -148,11 +148,14 @@ export type {
 	RegistrationOptionsJSON,
 	RegistrationResponseJSON,
 	StoredPasskey,
+	WebauthnAuthenticationResult,
 	WebauthnCeremony,
 	WebauthnChallengeStore,
 	WebauthnConfig,
 	WebauthnCredentialStore,
+	WebauthnRegistrationResult,
 	WebauthnUser,
+	WebauthnVerification,
 } from "./mfa/WebauthnProvider.js";
 export {
 	MemoryWebauthnChallengeStore,

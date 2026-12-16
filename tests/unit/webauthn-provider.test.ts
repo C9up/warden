@@ -292,7 +292,13 @@ describe("warden > WebauthnProvider — authentication", () => {
 			state,
 			auth.authenticate(options.challenge, 1),
 		);
-		expect(res).toEqual({ verified: true, userId: USER.id });
+		expect(res).toEqual({
+			verified: true,
+			userId: USER.id,
+			userVerified: true,
+			credentialDeviceType: "singleDevice",
+			credentialBackedUp: false,
+		});
 	});
 
 	it("rejects a forged signature", async () => {
@@ -503,6 +509,122 @@ describe("warden > WebauthnProvider — required user verification", () => {
 			auth.authenticate(a2.options.challenge, 2, ORIGIN, 0x05),
 		);
 		expect(withUv.verified).toBe(true);
+	});
+});
+
+/**
+ * A usernameless sign-in is the whole login, so it needs user verification.
+ *
+ * With the default `"preferred"` the UV flag was read only under `"required"`,
+ * so a usernameless sign-in passed on a presence touch alone (a stolen
+ * security key was a login), and neither finish method said whether UV had
+ * happened, so the caller could not enforce it either.
+ */
+describe("warden > WebAuthn user verification is reported and required for usernameless sign-in", () => {
+	async function enrolled(): Promise<{
+		p: WebauthnProvider;
+		auth: FakeAuthenticator;
+	}> {
+		const p = provider();
+		const auth = new FakeAuthenticator();
+		const reg = await p.startRegistration(USER);
+		await p.finishRegistration(
+			reg.state,
+			USER.id,
+			auth.register(reg.options.challenge),
+		);
+		return { p, auth };
+	}
+
+	it("refuses a presence-only usernameless sign-in under the default config", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication();
+		expect(options.userVerification).toBe("required");
+
+		const res = await p.finishAuthentication(
+			state,
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x01),
+		);
+
+		expect(res.verified).toBe(false);
+	});
+
+	it("accepts a usernameless sign-in with UV and reports it", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication();
+
+		const res = await p.finishAuthentication(
+			state,
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x05),
+		);
+
+		expect(res).toMatchObject({
+			verified: true,
+			userId: USER.id,
+			userVerified: true,
+		});
+	});
+
+	it("reports a presence-only second factor so the caller can decide", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication(USER.id);
+		expect(options.userVerification).toBe("preferred");
+
+		const res = await p.finishAuthentication(
+			state,
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x01),
+		);
+
+		expect(res).toMatchObject({ verified: true, userVerified: false });
+	});
+
+	it("reports the backup flags of a synced passkey", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication(USER.id);
+
+		const res = await p.finishAuthentication(
+			state,
+			// UP | UV | BE | BS
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x1d),
+		);
+
+		expect(res).toMatchObject({
+			verified: true,
+			credentialDeviceType: "multiDevice",
+			credentialBackedUp: true,
+		});
+	});
+
+	it("refuses a credential backed up but not backup-eligible", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication(USER.id);
+
+		const res = await p.finishAuthentication(
+			state,
+			// UP | UV | BS, BE unset
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x15),
+		);
+
+		expect(res.verified).toBe(false);
+	});
+
+	it("reports user verification on registration", async () => {
+		const p = provider();
+		const auth = new FakeAuthenticator();
+		const { options, state } = await p.startRegistration(USER);
+
+		const res = await p.finishRegistration(
+			state,
+			USER.id,
+			auth.register(options.challenge),
+		);
+
+		expect(res).toEqual({
+			verified: true,
+			userVerified: true,
+			credentialDeviceType: "singleDevice",
+			credentialBackedUp: false,
+		});
 	});
 });
 

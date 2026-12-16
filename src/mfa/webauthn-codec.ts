@@ -175,7 +175,16 @@ export function decodeCbor(buf: Buffer, start = 0, depth = 0): Decoded {
 
 export interface AuthenticatorData {
 	rpIdHash: Buffer;
-	flags: { up: boolean; uv: boolean; at: boolean; ed: boolean };
+	flags: {
+		up: boolean;
+		uv: boolean;
+		/** Backup eligible: the credential may be synced (a multi-device passkey). */
+		be: boolean;
+		/** Backup state: the credential is currently backed up. */
+		bs: boolean;
+		at: boolean;
+		ed: boolean;
+	};
 	signCount: number;
 	credentialId?: Buffer;
 	cosePublicKey?: CborMap;
@@ -194,6 +203,8 @@ export function parseAuthenticatorData(authData: Buffer): AuthenticatorData {
 	const flags = {
 		up: (flagsByte & 0x01) !== 0,
 		uv: (flagsByte & 0x04) !== 0,
+		be: (flagsByte & 0x08) !== 0,
+		bs: (flagsByte & 0x10) !== 0,
 		at: (flagsByte & 0x40) !== 0,
 		ed: (flagsByte & 0x80) !== 0,
 	};
