@@ -869,6 +869,53 @@ describe("warden > WebAuthn response strictness", () => {
 });
 
 /**
+ * The user handle is opaque, bounded and stable per account.
+ *
+ * It was the raw user id in UTF-8: an e-mail id put the address on every
+ * authenticator (returned as userHandle to whoever holds the device), and an
+ * id over 64 bytes made the browser refuse the ceremony with no server error.
+ */
+describe("warden > WebAuthn user handle", () => {
+	const EMAIL_ID = `${"x".repeat(80)}@example.com`;
+
+	it("is random bytes, at most 64, that do not carry the user id", async () => {
+		const { options } = await provider().startRegistration({
+			id: EMAIL_ID,
+			name: EMAIL_ID,
+		});
+		const handle = Buffer.from(options.user.id, "base64url");
+
+		expect(handle.length).toBeGreaterThanOrEqual(16);
+		expect(handle.length).toBeLessThanOrEqual(64);
+		expect(handle.toString("utf8")).not.toContain("example.com");
+	});
+
+	it("is stored with the passkey and reused for the account's next registration", async () => {
+		const credentials = new MemoryWebauthnCredentialStore();
+		const p = provider({ credentialStore: credentials });
+		const first = await p.startRegistration(USER);
+		await p.finishRegistration(
+			first.state,
+			USER.id,
+			new FakeAuthenticator().register(first.options.challenge),
+		);
+
+		const [stored] = await credentials.findByUser(USER.id);
+		expect(stored?.userHandle).toBe(first.options.user.id);
+		const second = await p.startRegistration(USER);
+		expect(second.options.user.id).toBe(first.options.user.id);
+	});
+
+	it("differs between accounts", async () => {
+		const p = provider();
+		const a = await p.startRegistration({ id: "a", name: "a" });
+		const b = await p.startRegistration({ id: "b", name: "b" });
+
+		expect(a.options.user.id).not.toBe(b.options.user.id);
+	});
+});
+
+/**
  * A ceremony belongs to the user who started it.
  *
  * The store kept only `state -> challenge`, so `finishRegistration(state,
@@ -885,12 +932,14 @@ describe("warden > binding a WebAuthn ceremony to its user", () => {
 			kind: "registration",
 			challenge: "c",
 			userId: "alice",
+			userHandle: "h",
 		});
 
 		expect(await store.take("s")).toEqual({
 			kind: "registration",
 			challenge: "c",
 			userId: "alice",
+			userHandle: "h",
 		});
 	});
 

@@ -123,6 +123,8 @@ export type WebauthnCeremony =
 			challenge: string;
 			/** The user this ceremony was started for; always present. */
 			userId: string;
+			/** Base64URL user handle offered to the authenticator. */
+			userHandle: string;
 	  }
 	| {
 			/** Started by `startAuthentication`. */
@@ -155,6 +157,12 @@ export interface StoredPasskey {
 	alg: number;
 	counter: number;
 	transports?: string[];
+	/**
+	 * Base64URL user handle the authenticator holds for this account: random
+	 * bytes, reused for the account's later registrations. Absent on passkeys
+	 * registered before warden generated it (their handle was the user id).
+	 */
+	userHandle?: string;
 }
 
 export interface WebauthnCredentialStore {
@@ -493,12 +501,21 @@ export class WebauthnProvider {
 		user: WebauthnUser,
 	): Promise<{ options: RegistrationOptionsJSON; state: string }> {
 		const existing = await this.#credentials.findByUser(user.id);
+		// WebAuthn L3 5.4.3 / 14.6.1: the user handle is at most 64 bytes and
+		// carries no personal information, since the authenticator keeps it and
+		// hands it to anyone holding the device. The raw user id (often an
+		// e-mail) broke both. It is random, as in @simplewebauthn/server, and
+		// stays the same for the account so a new registration replaces the
+		// authenticator's previous discoverable credential instead of adding one.
+		const userHandle =
+			existing.find((c) => c.userHandle !== undefined)?.userHandle ??
+			bufferToBase64url(randomBytes(32));
 		const challenge = bufferToBase64url(randomBytes(32));
 		const options: RegistrationOptionsJSON = {
 			challenge,
 			rp: { name: this.#rpName, id: this.#rpID },
 			user: {
-				id: bufferToBase64url(Buffer.from(user.id, "utf8")),
+				id: userHandle,
 				name: user.name,
 				displayName: user.displayName ?? user.name,
 			},
@@ -525,6 +542,7 @@ export class WebauthnProvider {
 			kind: "registration",
 			challenge,
 			userId: user.id,
+			userHandle,
 		});
 		return { options, state };
 	}
@@ -643,6 +661,7 @@ export class WebauthnProvider {
 				alg: parsed.alg,
 				counter: parsed.signCount,
 				transports: response.response.transports,
+				userHandle: ceremony.userHandle,
 			});
 		} catch (error) {
 			// A concurrent registration took the id between the check and the
