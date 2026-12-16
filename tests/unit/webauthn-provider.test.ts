@@ -152,9 +152,15 @@ class FakeAuthenticator {
 		signCount: number,
 		origin = ORIGIN,
 		flags = 0x05,
+		extraClientData: Record<string, unknown> = {},
 	): AuthenticationResponseJSON {
 		const clientDataRaw = Buffer.from(
-			JSON.stringify({ type: "webauthn.get", challenge, origin }),
+			JSON.stringify({
+				type: "webauthn.get",
+				challenge,
+				origin,
+				...extraClientData,
+			}),
 			"utf8",
 		);
 		// flags default UP | UV (no attested credential data on assertion);
@@ -625,6 +631,93 @@ describe("warden > WebAuthn user verification is reported and required for usern
 			credentialDeviceType: "singleDevice",
 			credentialBackedUp: false,
 		});
+	});
+});
+
+/**
+ * A ceremony made inside a frame a foreign site embeds is not a sign-in here.
+ *
+ * Only `origin` was read, so a response with `crossOrigin: true` and a
+ * `topOrigin` of any site passed: that site could frame the sign-in and have
+ * the user complete it on its page.
+ */
+describe("warden > WebAuthn crossOrigin / topOrigin", () => {
+	async function enrolled(
+		topOrigin?: string,
+	): Promise<{ p: WebauthnProvider; auth: FakeAuthenticator }> {
+		const p = new WebauthnProvider({
+			rpName: "Fluveo",
+			rpID: RP_ID,
+			origin: ORIGIN,
+			topOrigin,
+		});
+		const auth = new FakeAuthenticator();
+		const reg = await p.startRegistration(USER);
+		await p.finishRegistration(
+			reg.state,
+			USER.id,
+			auth.register(reg.options.challenge),
+		);
+		return { p, auth };
+	}
+
+	it("refuses a cross-origin assertion embedded by a foreign site", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication(USER.id);
+
+		const res = await p.finishAuthentication(
+			state,
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x05, {
+				crossOrigin: true,
+				topOrigin: "https://evil.example",
+			}),
+		);
+
+		expect(res.verified).toBe(false);
+	});
+
+	it("refuses a topOrigin on a response that is not cross-origin", async () => {
+		const { p, auth } = await enrolled("https://partner.example");
+		const { options, state } = await p.startAuthentication(USER.id);
+
+		const res = await p.finishAuthentication(
+			state,
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x05, {
+				crossOrigin: false,
+				topOrigin: "https://partner.example",
+			}),
+		);
+
+		expect(res.verified).toBe(false);
+	});
+
+	it("accepts a cross-origin assertion from an allowed top origin", async () => {
+		const { p, auth } = await enrolled("https://partner.example");
+		const { options, state } = await p.startAuthentication(USER.id);
+
+		const res = await p.finishAuthentication(
+			state,
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x05, {
+				crossOrigin: true,
+				topOrigin: "https://partner.example",
+			}),
+		);
+
+		expect(res.verified).toBe(true);
+	});
+
+	it("still accepts a same-origin assertion that says crossOrigin false", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication(USER.id);
+
+		const res = await p.finishAuthentication(
+			state,
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x05, {
+				crossOrigin: false,
+			}),
+		);
+
+		expect(res.verified).toBe(true);
 	});
 });
 

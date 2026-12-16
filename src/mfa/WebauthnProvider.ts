@@ -348,6 +348,13 @@ export interface WebauthnConfig {
 	rpID: string;
 	/** Expected origin(s) of the ceremony (e.g. `https://fluveo.ch`). */
 	origin: string | string[];
+	/**
+	 * Top-level origin(s) allowed to embed the ceremony in a frame. Default
+	 * none: a response the browser marks `crossOrigin: true` is refused, since
+	 * it was made inside a page some other site controls. List here only the
+	 * sites you embed your own sign-in in (WebAuthn L3 `topOrigin`).
+	 */
+	topOrigin?: string | string[];
 	challengeStore?: WebauthnChallengeStore;
 	credentialStore?: WebauthnCredentialStore;
 	/** Ceremony timeout in ms. Default `60000`. */
@@ -409,6 +416,7 @@ export class WebauthnProvider {
 	readonly #rpName: string;
 	readonly #rpID: string;
 	readonly #origins: string[];
+	readonly #topOrigins: string[];
 	readonly #timeout: number;
 	readonly #algorithms: number[];
 	readonly #userVerification: UserVerificationRequirement;
@@ -426,6 +434,12 @@ export class WebauthnProvider {
 		this.#origins = Array.isArray(config.origin)
 			? config.origin
 			: [config.origin];
+		this.#topOrigins =
+			config.topOrigin === undefined
+				? []
+				: Array.isArray(config.topOrigin)
+					? config.topOrigin
+					: [config.topOrigin];
 		this.#timeout = config.timeout ?? 60_000;
 		this.#algorithms = config.supportedAlgorithms ?? DEFAULT_ALGS;
 		this.#userVerification = config.userVerification ?? "preferred";
@@ -737,7 +751,10 @@ export class WebauthnProvider {
 		};
 	}
 
-	/** Validate clientDataJSON: type, challenge match, and origin allow-list. */
+	/**
+	 * Validate clientDataJSON: type, challenge match, origin allow-list, and
+	 * the frame it was made in (crossOrigin / topOrigin).
+	 */
 	#validClientData(
 		clientDataB64: string,
 		expectedType: "webauthn.create" | "webauthn.get",
@@ -764,7 +781,31 @@ export class WebauthnProvider {
 			Reflect.get(parsed, "type") === expectedType &&
 			Reflect.get(parsed, "challenge") === expectedChallenge &&
 			typeof origin === "string" &&
-			this.#origins.includes(origin)
+			this.#origins.includes(origin) &&
+			this.#validFrame(
+				Reflect.get(parsed, "crossOrigin"),
+				Reflect.get(parsed, "topOrigin"),
+			)
+		);
+	}
+
+	/**
+	 * A ceremony run in a frame that a foreign site embeds carries
+	 * `crossOrigin: true` and that site as `topOrigin`. Reading `origin` alone
+	 * accepted it, so a page anyone controls could frame the sign-in and have
+	 * the user complete it there. As in @simplewebauthn/server, a cross-origin
+	 * response passes only when its top origin is explicitly allowed, and a
+	 * `topOrigin` on a same-origin response is a contradiction.
+	 */
+	#validFrame(crossOrigin: unknown, topOrigin: unknown): boolean {
+		if (crossOrigin === true) {
+			return (
+				typeof topOrigin === "string" && this.#topOrigins.includes(topOrigin)
+			);
+		}
+		return (
+			(crossOrigin === undefined || crossOrigin === false) &&
+			topOrigin === undefined
 		);
 	}
 
