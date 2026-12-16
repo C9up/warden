@@ -55,6 +55,12 @@ pub fn verify(token: &str, secret: &[u8]) -> Result<String, String> {
             header["alg"]
         ));
     }
+    // RFC 7515 4.1.11: a `crit` header names extensions the recipient MUST
+    // understand, or reject the token. This engine understands none, so any
+    // `crit` is refused rather than silently ignored.
+    if header.get("crit").is_some() {
+        return Err("Unsupported critical header extension".to_string());
+    }
 
     let message = format!("{}.{}", parts[0], parts[1]);
 
@@ -85,19 +91,26 @@ pub fn verify(token: &str, secret: &[u8]) -> Result<String, String> {
         return Err("Payload is not a JSON object".to_string());
     }
 
-    let now = std::time::SystemTime::now()
+    let since_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+        .unwrap_or_default();
+    let now = since_epoch.as_secs() as i64;
     // `exp` is MANDATORY: a token without one would be valid forever.
     match claims["exp"].as_i64() {
         Some(exp) if now > exp => return Err("Token expired".to_string()),
         Some(_) => {} // valid
         None => return Err("Token missing exp claim".to_string()),
     }
-    if let Some(nbf) = claims["nbf"].as_i64() {
-        if now < nbf {
-            return Err("Token not yet valid".to_string());
+    // A present `nbf` is a NumericDate (RFC 7519 4.1.5), which may carry a
+    // fraction. Reading it with `as_i64` skipped a decimal or a string, so a
+    // not-yet-valid token passed; anything that is not a number is refused.
+    if let Some(nbf) = claims.get("nbf") {
+        match nbf.as_f64() {
+            Some(nbf) if since_epoch.as_secs_f64() < nbf => {
+                return Err("Token not yet valid".to_string())
+            }
+            Some(_) => {}
+            None => return Err("Invalid nbf claim".to_string()),
         }
     }
 
@@ -259,5 +272,63 @@ mod tests {
         let result = verify(&token, secret);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("not yet valid"));
+    }
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn test_decimal_nbf_future_rejected() {
+        let secret = b"my-secret-key-at-least-32-bytes!";
+        let nbf = now_secs() + 86_400;
+        let payload = format!(r#"{{"sub":"1","exp":9999999999,"nbf":{nbf}.5}}"#);
+        let token = sign(&payload, secret).unwrap();
+        let result = verify(&token, secret);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not yet valid"));
+    }
+
+    #[test]
+    fn test_decimal_nbf_past_accepted() {
+        let secret = b"my-secret-key-at-least-32-bytes!";
+        let nbf = now_secs() - 60;
+        let payload = format!(r#"{{"sub":"1","exp":9999999999,"nbf":{nbf}.5}}"#);
+        let token = sign(&payload, secret).unwrap();
+        assert!(verify(&token, secret).is_ok());
+    }
+
+    #[test]
+    fn test_non_number_nbf_rejected() {
+        let secret = b"my-secret-key-at-least-32-bytes!";
+        let future = now_secs() + 86_400;
+        for nbf in [
+            format!(r#""{future}""#),
+            "null".to_string(),
+            "true".to_string(),
+        ] {
+            let payload = format!(r#"{{"sub":"1","exp":9999999999,"nbf":{nbf}}}"#);
+            let token = sign(&payload, secret).unwrap();
+            let result = verify(&token, secret);
+            assert!(result.is_err(), "nbf {nbf} was accepted");
+            assert!(result.unwrap_err().contains("Invalid nbf"));
+        }
+    }
+
+    #[test]
+    fn test_unknown_crit_rejected() {
+        let secret = b"my-secret-key-at-least-32-bytes!";
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","crit":["x-unknown"]}"#);
+        let payload = URL_SAFE_NO_PAD.encode(r#"{"sub":"1","exp":9999999999}"#);
+        let message = format!("{}.{}", header, payload);
+        let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+        mac.update(message.as_bytes());
+        let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let result = verify(&format!("{}.{}", message, signature), secret);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("critical header"));
     }
 }
