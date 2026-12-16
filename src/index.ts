@@ -148,6 +148,7 @@ export type {
 	RegistrationOptionsJSON,
 	RegistrationResponseJSON,
 	StoredPasskey,
+	WebauthnCeremony,
 	WebauthnChallengeStore,
 	WebauthnConfig,
 	WebauthnCredentialStore,

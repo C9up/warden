@@ -442,14 +442,23 @@ describe("warden > WebauthnProvider — challenge TTL", () => {
 		vi.useFakeTimers();
 		try {
 			const store = new MemoryWebauthnChallengeStore(1000);
-			await store.save("s1", { challenge: "chal-1", userId: "u1" });
+			await store.save("s1", {
+				kind: "authentication",
+				challenge: "chal-1",
+				userId: "u1",
+			});
 			vi.advanceTimersByTime(1001);
 			expect(await store.take("s1")).toBeNull();
 
 			// A fresh ceremony within the TTL is still returned once, identity
 			// included — that is what binds the passkey to who started it.
-			await store.save("s2", { challenge: "chal-2", userId: "u2" });
+			await store.save("s2", {
+				kind: "authentication",
+				challenge: "chal-2",
+				userId: "u2",
+			});
 			expect(await store.take("s2")).toEqual({
+				kind: "authentication",
 				challenge: "chal-2",
 				userId: "u2",
 			});
@@ -510,9 +519,17 @@ describe("warden > WebauthnProvider — required user verification", () => {
 describe("warden > binding a WebAuthn ceremony to its user", () => {
 	it("carries the identity alongside the challenge", async () => {
 		const store = new MemoryWebauthnChallengeStore();
-		await store.save("s", { challenge: "c", userId: "alice" });
+		await store.save("s", {
+			kind: "registration",
+			challenge: "c",
+			userId: "alice",
+		});
 
-		expect(await store.take("s")).toEqual({ challenge: "c", userId: "alice" });
+		expect(await store.take("s")).toEqual({
+			kind: "registration",
+			challenge: "c",
+			userId: "alice",
+		});
 	});
 
 	it("refuses a registration finished for a DIFFERENT user", async () => {
@@ -559,6 +576,76 @@ describe("warden > binding a WebAuthn ceremony to its user", () => {
 		);
 
 		expect(await challenges.take(state)).toBeNull();
+	});
+});
+
+/**
+ * A ceremony state completes only the ceremony that minted it.
+ *
+ * The store kept `{ challenge, userId? }` and nothing said which of the two
+ * ceremonies had started it; the `type` in clientDataJSON is written by the
+ * client, so it proves nothing. A usernameless authentication state (no user)
+ * completed a registration for ANY userId, putting an attacker's key on the
+ * victim's account, and a second-factor state started for alice enrolled a new
+ * passkey for her.
+ */
+describe("warden > a WebAuthn ceremony state completes only its own kind", () => {
+	it("refuses a usernameless authentication state handed to finishRegistration", async () => {
+		const credentials = new MemoryWebauthnCredentialStore();
+		const p = provider({ credentialStore: credentials });
+		const attacker = new FakeAuthenticator();
+		const { options, state } = await p.startAuthentication();
+
+		const res = await p.finishRegistration(
+			state,
+			"victim",
+			attacker.register(options.challenge),
+		);
+
+		expect(res.verified).toBe(false);
+		expect(await credentials.findByUser("victim")).toHaveLength(0);
+	});
+
+	it("refuses an authentication state started for the same user", async () => {
+		const credentials = new MemoryWebauthnCredentialStore();
+		const p = provider({ credentialStore: credentials });
+		const owner = new FakeAuthenticator();
+		const reg = await p.startRegistration(USER);
+		await p.finishRegistration(
+			reg.state,
+			USER.id,
+			owner.register(reg.options.challenge),
+		);
+		const other = new FakeAuthenticator();
+		const { options, state } = await p.startAuthentication(USER.id);
+
+		const res = await p.finishRegistration(
+			state,
+			USER.id,
+			other.register(options.challenge),
+		);
+
+		expect(res.verified).toBe(false);
+		expect(await credentials.findByUser(USER.id)).toHaveLength(1);
+	});
+
+	it("refuses a registration state handed to finishAuthentication", async () => {
+		const p = provider();
+		const auth = new FakeAuthenticator();
+		const reg = await p.startRegistration(USER);
+		await p.finishRegistration(
+			reg.state,
+			USER.id,
+			auth.register(reg.options.challenge),
+		);
+		const { options, state } = await p.startRegistration(USER);
+
+		const res = await p.finishAuthentication(
+			state,
+			auth.authenticate(options.challenge, 1),
+		);
+
+		expect(res.verified).toBe(false);
 	});
 });
 
@@ -725,7 +812,11 @@ describe("warden > the challenge TTL has to be a duration", () => {
 		vi.useFakeTimers();
 		try {
 			const store = new MemoryWebauthnChallengeStore(1000);
-			await store.save("s", { challenge: "c", userId: "u" });
+			await store.save("s", {
+				kind: "authentication",
+				challenge: "c",
+				userId: "u",
+			});
 
 			vi.advanceTimersByTime(1000);
 

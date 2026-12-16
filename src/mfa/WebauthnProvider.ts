@@ -106,14 +106,34 @@ export interface AuthenticationOptionsJSON {
  * request, or whose session changed between the two steps, attached a valid
  * passkey to the wrong account — a working credential on someone else's login.
  */
-export interface WebauthnCeremony {
-	challenge: string;
-	/**
-	 * The user this ceremony was started for. Absent only for a usernameless
-	 * authentication, where the credential itself names the owner.
-	 */
-	userId?: string;
-}
+export type WebauthnCeremony =
+	| {
+			/**
+			 * Started by `startRegistration`, the only state `finishRegistration`
+			 * accepts.
+			 *
+			 * The kind is stored WITH the challenge for the same reason the
+			 * identity is: the `type` in clientDataJSON is written by the client,
+			 * so it proves nothing about which ceremony the server started. An
+			 * authentication state (usernameless, so with no user) completed a
+			 * registration for any `userId` the caller named, and one started for
+			 * alice's second-factor step enrolled a new passkey on her account.
+			 */
+			kind: "registration";
+			challenge: string;
+			/** The user this ceremony was started for; always present. */
+			userId: string;
+	  }
+	| {
+			/** Started by `startAuthentication`. */
+			kind: "authentication";
+			challenge: string;
+			/**
+			 * The user this ceremony was started for. Absent for a usernameless
+			 * authentication, where the credential itself names the owner.
+			 */
+			userId?: string;
+	  };
 
 export interface WebauthnChallengeStore {
 	save(state: string, ceremony: WebauthnCeremony): Promise<void>;
@@ -200,7 +220,7 @@ function parsePayload<T>(parse: () => T | null): T | null {
 }
 
 export class MemoryWebauthnChallengeStore implements WebauthnChallengeStore {
-	#store = new Map<string, WebauthnCeremony & { expiresAt: number }>();
+	#store = new Map<string, { ceremony: WebauthnCeremony; expiresAt: number }>();
 	readonly #ttlMs: number;
 
 	/**
@@ -250,7 +270,7 @@ export class MemoryWebauthnChallengeStore implements WebauthnChallengeStore {
 			throw new E_WARDEN_WEBAUTHN_STORE_FULL([this.#maxEntries]);
 		}
 		this.#store.set(state, {
-			...ceremony,
+			ceremony: { ...ceremony },
 			expiresAt: Date.now() + this.#ttlMs,
 		});
 		if (this.#store.size > this.#sweepAt) this.#sweep();
@@ -272,7 +292,7 @@ export class MemoryWebauthnChallengeStore implements WebauthnChallengeStore {
 		if (!entry || entry.expiresAt <= Date.now()) {
 			return null;
 		}
-		return { challenge: entry.challenge, userId: entry.userId };
+		return entry.ceremony;
 	}
 }
 
@@ -422,7 +442,11 @@ export class WebauthnProvider {
 		const state = randomBytes(16).toString("hex");
 		// The identity travels WITH the challenge. Stored apart, `finish` had to
 		// trust whatever `userId` the caller handed back.
-		await this.#challenges.save(state, { challenge, userId: user.id });
+		await this.#challenges.save(state, {
+			kind: "registration",
+			challenge,
+			userId: user.id,
+		});
 		return { options, state };
 	}
 
@@ -439,13 +463,18 @@ export class WebauthnProvider {
 		if (!ceremony) {
 			return { verified: false };
 		}
+		// Only a state minted by `startRegistration` registers a passkey: an
+		// authentication state handed here (usernameless, so naming nobody, or a
+		// second-factor step) would otherwise enrol a key the server never
+		// offered to enrol.
+		//
 		// The passkey is registered for the user who STARTED the ceremony, not
 		// for whoever the caller names now. A mismatch is an integration reading
 		// the id back from the request, or a session that changed between the
 		// two steps; either way it would attach a working credential to the
 		// wrong account, so it is refused rather than resolved in someone's
 		// favour.
-		if (ceremony.userId !== undefined && ceremony.userId !== userId) {
+		if (ceremony.kind !== "registration" || ceremony.userId !== userId) {
 			return { verified: false };
 		}
 		if (
@@ -554,7 +583,11 @@ export class WebauthnProvider {
 		// `userId` is optional here: a usernameless login is named by the
 		// credential itself. When it IS given, storing it lets `finish` refuse an
 		// assertion from someone else's passkey.
-		await this.#challenges.save(state, { challenge, userId });
+		await this.#challenges.save(state, {
+			kind: "authentication",
+			challenge,
+			userId,
+		});
 		return { options, state };
 	}
 
@@ -568,7 +601,9 @@ export class WebauthnProvider {
 		response: AuthenticationResponseJSON,
 	): Promise<{ verified: boolean; userId?: string }> {
 		const ceremony = await this.#challenges.take(state);
-		if (!ceremony) {
+		// A registration state does not sign anyone in: the kind is the
+		// server's record of what it started, the client-written `type` is not.
+		if (ceremony?.kind !== "authentication") {
 			return { verified: false };
 		}
 		if (
