@@ -67,6 +67,8 @@ function cMap(entries: Array<[number | string, Buffer]>): Buffer {
 /** A fake authenticator backed by a real EC P-256 keypair. */
 class FakeAuthenticator {
 	readonly credentialId: Buffer;
+	/** Bytes appended to every authenticator data (extensions or garbage). */
+	authDataSuffix: Buffer = Buffer.alloc(0);
 	private readonly privateKey: KeyObject;
 	private readonly coseKey: Buffer;
 
@@ -117,21 +119,30 @@ class FakeAuthenticator {
 				this.coseKey,
 			);
 		}
+		parts.push(this.authDataSuffix);
 		return Buffer.concat(parts);
 	}
 
-	register(challenge: string, origin = ORIGIN): RegistrationResponseJSON {
+	register(
+		challenge: string,
+		origin = ORIGIN,
+		attestation: { fmt: string; attStmt: Buffer; flags: number } = {
+			fmt: "none",
+			attStmt: cMap([]),
+			flags: 0x45,
+		},
+	): RegistrationResponseJSON {
 		const clientData = b64url(
 			Buffer.from(
 				JSON.stringify({ type: "webauthn.create", challenge, origin }),
 				"utf8",
 			),
 		);
-		// flags: UP | UV | AT
-		const authData = this.authData(0x45, 0, true);
+		// default flags: UP | UV | AT
+		const authData = this.authData(attestation.flags, 0, true);
 		const attestationObject = cMap([
-			["fmt", cText("none")],
-			["attStmt", cMap([])],
+			["fmt", cText(attestation.fmt)],
+			["attStmt", attestation.attStmt],
 			["authData", cBytes(authData)],
 		]);
 		const id = b64url(this.credentialId);
@@ -718,6 +729,142 @@ describe("warden > WebAuthn crossOrigin / topOrigin", () => {
 		);
 
 		expect(res.verified).toBe(true);
+	});
+});
+
+/**
+ * The response is parsed as strictly as the spec and @simplewebauthn/server.
+ *
+ * Leftover authenticator-data bytes, a credential id over 1023 bytes, an
+ * envelope whose id is not its rawId or whose type is not "public-key", and an
+ * attestation "none" carrying a statement all passed: none of them is a
+ * signature bypass, but each was a malformed authenticator answer accepted
+ * silently, and the long id was stored and listed back forever.
+ */
+describe("warden > WebAuthn response strictness", () => {
+	async function enrolled(): Promise<{
+		p: WebauthnProvider;
+		auth: FakeAuthenticator;
+	}> {
+		const p = provider();
+		const auth = new FakeAuthenticator();
+		const reg = await p.startRegistration(USER);
+		await p.finishRegistration(
+			reg.state,
+			USER.id,
+			auth.register(reg.options.challenge),
+		);
+		return { p, auth };
+	}
+
+	async function register(
+		auth: FakeAuthenticator,
+		attestation?: { fmt: string; attStmt: Buffer; flags: number },
+	): Promise<{ verified: boolean; stored: number }> {
+		const credentials = new MemoryWebauthnCredentialStore();
+		const p = provider({ credentialStore: credentials });
+		const { options, state } = await p.startRegistration(USER);
+		const res = await p.finishRegistration(
+			state,
+			USER.id,
+			auth.register(options.challenge, ORIGIN, attestation),
+		);
+		return {
+			verified: res.verified,
+			stored: (await credentials.findByUser(USER.id)).length,
+		};
+	}
+
+	it("refuses an assertion whose authenticator data has leftover bytes", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication(USER.id);
+		auth.authDataSuffix = Buffer.from("garbage-garbage");
+
+		const res = await p.finishAuthentication(
+			state,
+			auth.authenticate(options.challenge, 1),
+		);
+
+		expect(res.verified).toBe(false);
+	});
+
+	it("refuses registration data with bytes after the COSE key", async () => {
+		const auth = new FakeAuthenticator();
+		auth.authDataSuffix = Buffer.from("xxxxxxxx");
+
+		expect(await register(auth)).toEqual({ verified: false, stored: 0 });
+	});
+
+	it("accepts an assertion that carries a well-formed extensions map", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication(USER.id);
+		auth.authDataSuffix = cMap([["credProps", cMap([])]]);
+
+		const res = await p.finishAuthentication(
+			state,
+			// UP | UV | ED
+			auth.authenticate(options.challenge, 1, ORIGIN, 0x85),
+		);
+
+		expect(res.verified).toBe(true);
+	});
+
+	it("refuses an envelope whose rawId is not its id", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication(USER.id);
+
+		const res = await p.finishAuthentication(state, {
+			...auth.authenticate(options.challenge, 1),
+			rawId: "AAAA",
+		});
+
+		expect(res.verified).toBe(false);
+	});
+
+	it("refuses an envelope whose type is not public-key", async () => {
+		const { p, auth } = await enrolled();
+		const { options, state } = await p.startAuthentication(USER.id);
+		// The body is client JSON: the declared type does not hold at run time.
+		const response = auth.authenticate(options.challenge, 1);
+		Reflect.set(response, "type", "nonsense");
+
+		const res = await p.finishAuthentication(state, response);
+
+		expect(res.verified).toBe(false);
+	});
+
+	it("refuses a credential id longer than 1023 bytes", async () => {
+		expect(await register(new FakeAuthenticator(randomBytes(2000)))).toEqual({
+			verified: false,
+			stored: 0,
+		});
+	});
+
+	it("still registers a credential id of exactly 1023 bytes", async () => {
+		expect(await register(new FakeAuthenticator(randomBytes(1023)))).toEqual({
+			verified: true,
+			stored: 1,
+		});
+	});
+
+	it('refuses fmt "none" with a non-empty attestation statement', async () => {
+		const res = await register(new FakeAuthenticator(), {
+			fmt: "none",
+			attStmt: cMap([["sig", cBytes(Buffer.from("junk"))]]),
+			flags: 0x45,
+		});
+
+		expect(res).toEqual({ verified: false, stored: 0 });
+	});
+
+	it("refuses an attestation format outside the WebAuthn registry", async () => {
+		const res = await register(new FakeAuthenticator(), {
+			fmt: "made-up",
+			attStmt: cMap([]),
+			flags: 0x45,
+		});
+
+		expect(res).toEqual({ verified: false, stored: 0 });
 	});
 });
 

@@ -192,7 +192,18 @@ export interface AuthenticatorData {
 	cosePublicKeyBytes?: Buffer;
 }
 
-/** Parse the raw authenticator-data structure (§6.1 of the WebAuthn spec). */
+/** WebAuthn L3 7.1: a credential id longer than this fails registration. */
+const MAX_CREDENTIAL_ID_BYTES = 1023;
+
+/**
+ * Parse the raw authenticator-data structure (§6.1 of the WebAuthn spec).
+ *
+ * Strict about its length, as @simplewebauthn/server is: the structure ends
+ * after the attested credential data and the extensions map, and a byte past
+ * that is refused. The credential id is bounded by the spec's 1023 bytes; it
+ * is stored and listed back in every `allowCredentials`, so an unbounded one
+ * grew every row and every options payload of its owner.
+ */
 export function parseAuthenticatorData(authData: Buffer): AuthenticatorData {
 	if (authData.length < 37) {
 		throw new Error("authenticatorData is too short");
@@ -213,19 +224,40 @@ export function parseAuthenticatorData(authData: Buffer): AuthenticatorData {
 		flags,
 		signCount: authData.readUInt32BE(33),
 	};
+	// Where the structure ends so far: right after the sign counter.
+	let end = 37;
 	if (flags.at) {
 		if (authData.length < 55) {
 			throw new Error("attested credential data is truncated");
 		}
 		const credIdLen = authData.readUInt16BE(53);
-		result.credentialId = authData.subarray(55, 55 + credIdLen);
+		if (credIdLen > MAX_CREDENTIAL_ID_BYTES) {
+			throw new Error("credential id is longer than 1023 bytes");
+		}
 		const coseStart = 55 + credIdLen;
+		// `subarray` clamps silently; a length that runs past the buffer is a
+		// truncated structure, not a shorter id.
+		if (coseStart > authData.length) {
+			throw new Error("credential id is truncated");
+		}
+		result.credentialId = authData.subarray(55, coseStart);
 		const decoded = decodeCbor(authData, coseStart);
 		if (!(decoded.value instanceof Map)) {
 			throw new Error("COSE public key is not a CBOR map");
 		}
 		result.cosePublicKey = decoded.value;
 		result.cosePublicKeyBytes = authData.subarray(coseStart, decoded.next);
+		end = decoded.next;
+	}
+	if (flags.ed) {
+		const extensions = decodeCbor(authData, end);
+		if (!(extensions.value instanceof Map)) {
+			throw new Error("authenticator extensions are not a CBOR map");
+		}
+		end = extensions.next;
+	}
+	if (end !== authData.length) {
+		throw new Error("authenticatorData has leftover bytes");
 	}
 	return result;
 }

@@ -411,6 +411,41 @@ export interface WebauthnUser {
 
 const DEFAULT_ALGS = [-7, -257, -8];
 
+/**
+ * The attestation statement formats of the WebAuthn registry, as
+ * @simplewebauthn/server supports them. Their statements are not verified
+ * (trust on registration, see the top of this file), but a format outside
+ * this list is not a WebAuthn authenticator's answer and is refused.
+ */
+const ATTESTATION_FORMATS = new Set([
+	"none",
+	"packed",
+	"tpm",
+	"android-key",
+	"android-safetynet",
+	"fido-u2f",
+	"apple",
+]);
+
+/**
+ * The `PublicKeyCredential` envelope, as the spec and @simplewebauthn/server
+ * require it: `id` is the base64url of `rawId` and the type is "public-key".
+ * The body is attacker-supplied JSON, so this is read at run time whatever
+ * the declared type says.
+ */
+function validEnvelope(response: {
+	id: unknown;
+	rawId: unknown;
+	type: unknown;
+}): boolean {
+	return (
+		typeof response.id === "string" &&
+		response.id !== "" &&
+		response.id === response.rawId &&
+		response.type === "public-key"
+	);
+}
+
 export class WebauthnProvider {
 	readonly kind = "webauthn" as const;
 	readonly #rpName: string;
@@ -521,6 +556,9 @@ export class WebauthnProvider {
 		if (ceremony.kind !== "registration" || ceremony.userId !== userId) {
 			return { verified: false };
 		}
+		if (!validEnvelope(response)) {
+			return { verified: false };
+		}
 		if (
 			!this.#validClientData(
 				response.response.clientDataJSON,
@@ -546,6 +584,18 @@ export class WebauthnProvider {
 				base64urlToBuffer(response.response.attestationObject),
 			).value;
 			if (!(attestation instanceof Map)) return null;
+			// Not verified, but still read: an unknown format, or a "none"
+			// that carries a statement, is a malformed answer.
+			const fmt = attestation.get("fmt");
+			const attStmt = attestation.get("attStmt");
+			if (
+				typeof fmt !== "string" ||
+				!ATTESTATION_FORMATS.has(fmt) ||
+				!(attStmt instanceof Map) ||
+				(fmt === "none" && attStmt.size > 0)
+			) {
+				return null;
+			}
 			const authDataRaw = attestation.get("authData");
 			if (!Buffer.isBuffer(authDataRaw)) return null;
 			const authData = parseAuthenticatorData(authDataRaw);
@@ -654,7 +704,7 @@ export class WebauthnProvider {
 		const ceremony = await this.#challenges.take(state);
 		// A registration state does not sign anyone in: the kind is the
 		// server's record of what it started, the client-written `type` is not.
-		if (ceremony?.kind !== "authentication") {
+		if (ceremony?.kind !== "authentication" || !validEnvelope(response)) {
 			return { verified: false };
 		}
 		if (
