@@ -123,8 +123,6 @@ export type WebauthnCeremony =
 			challenge: string;
 			/** The user this ceremony was started for; always present. */
 			userId: string;
-			/** Base64URL user handle offered to the authenticator. */
-			userHandle: string;
 	  }
 	| {
 			/** Started by `startAuthentication`. */
@@ -157,12 +155,6 @@ export interface StoredPasskey {
 	alg: number;
 	counter: number;
 	transports?: string[];
-	/**
-	 * Base64URL user handle the authenticator holds for this account: random
-	 * bytes, reused for the account's later registrations. Absent on passkeys
-	 * registered before warden generated it (their handle was the user id).
-	 */
-	userHandle?: string;
 }
 
 export interface WebauthnCredentialStore {
@@ -205,6 +197,25 @@ export interface WebauthnCredentialStore {
 	 * clause — `AND $next >= counter`.
 	 */
 	advanceCounter(id: string, expected: number, next: number): Promise<boolean>;
+	/**
+	 * Return the account's WebAuthn user handle, fixing it to `candidate` (32
+	 * random bytes, base64url) when the account has none yet.
+	 *
+	 * The handle is what the authenticator keeps for the account, so it must
+	 * be the same for every registration of that account: an authenticator
+	 * then replaces its discoverable credential instead of adding a second
+	 * one. Reading it off a stored passkey left it unset until the first
+	 * registration finished, and two ceremonies started meanwhile (two tabs,
+	 * two replicas) each minted their own. It is decided here, ATOMICALLY, at
+	 * the start of the first ceremony: whoever writes first wins and every
+	 * other caller gets the winner's value back, never its own candidate.
+	 *
+	 *   SQL    INSERT INTO webauthn_user_handles (user_id, handle)
+	 *          VALUES ($userId, $candidate) ON CONFLICT (user_id) DO NOTHING;
+	 *          SELECT handle FROM webauthn_user_handles WHERE user_id = $userId
+	 *   Redis  SET key $candidate NX, then GET key
+	 */
+	claimUserHandle(userId: string, candidate: string): Promise<string>;
 }
 
 /**
@@ -306,6 +317,7 @@ export class MemoryWebauthnChallengeStore implements WebauthnChallengeStore {
 
 export class MemoryWebauthnCredentialStore implements WebauthnCredentialStore {
 	#store = new Map<string, StoredPasskey>();
+	#userHandles = new Map<string, string>();
 	async save(passkey: StoredPasskey): Promise<void> {
 		// Check and write with no `await` between them: atomic on a
 		// single-threaded runtime, so two registrations of one id cannot both land.
@@ -340,6 +352,13 @@ export class MemoryWebauthnCredentialStore implements WebauthnCredentialStore {
 		if (next < expected) return false;
 		this.#store.set(id, { ...p, counter: next });
 		return true;
+	}
+	/** Read and write with no `await` between them: atomic here. */
+	async claimUserHandle(userId: string, candidate: string): Promise<string> {
+		const held = this.#userHandles.get(userId);
+		if (held !== undefined) return held;
+		this.#userHandles.set(userId, candidate);
+		return candidate;
 	}
 }
 
@@ -490,6 +509,13 @@ export class WebauthnProvider {
 			config.challengeStore ?? new MemoryWebauthnChallengeStore();
 		this.#credentials =
 			config.credentialStore ?? new MemoryWebauthnCredentialStore();
+		// A store written before `claimUserHandle` joined the contract would
+		// fail on the first registration; refusing it here says why at boot.
+		if (typeof this.#credentials.claimUserHandle !== "function") {
+			throw new E_WARDEN_INVALID_CONFIG([
+				"WebauthnProvider credentialStore must implement claimUserHandle(userId, candidate)",
+			]);
+		}
 	}
 
 	/**
@@ -505,11 +531,14 @@ export class WebauthnProvider {
 		// carries no personal information, since the authenticator keeps it and
 		// hands it to anyone holding the device. The raw user id (often an
 		// e-mail) broke both. It is random, as in @simplewebauthn/server, and
-		// stays the same for the account so a new registration replaces the
-		// authenticator's previous discoverable credential instead of adding one.
-		const userHandle =
-			existing.find((c) => c.userHandle !== undefined)?.userHandle ??
-			bufferToBase64url(randomBytes(32));
+		// fixed once per account by the store, so every ceremony of the account,
+		// concurrent ones and other replicas included, offers the same handle.
+		// NAMED DEVIATION from @simplewebauthn/server, which leaves keeping the
+		// handle to the application: warden owns the store, so it fixes it.
+		const userHandle = await this.#credentials.claimUserHandle(
+			user.id,
+			bufferToBase64url(randomBytes(32)),
+		);
 		const challenge = bufferToBase64url(randomBytes(32));
 		const options: RegistrationOptionsJSON = {
 			challenge,
@@ -542,7 +571,6 @@ export class WebauthnProvider {
 			kind: "registration",
 			challenge,
 			userId: user.id,
-			userHandle,
 		});
 		return { options, state };
 	}
@@ -661,7 +689,6 @@ export class WebauthnProvider {
 				alg: parsed.alg,
 				counter: parsed.signCount,
 				transports: response.response.transports,
-				userHandle: ceremony.userHandle,
 			});
 		} catch (error) {
 			// A concurrent registration took the id between the check and the

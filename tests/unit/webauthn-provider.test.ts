@@ -18,6 +18,7 @@ import {
 	MemoryWebauthnChallengeStore,
 	MemoryWebauthnCredentialStore,
 	type RegistrationResponseJSON,
+	type StoredPasskey,
 	type WebauthnCredentialStore,
 	WebauthnProvider,
 } from "../../src/mfa/WebauthnProvider.js";
@@ -383,6 +384,8 @@ describe("warden > WebauthnProvider — authentication", () => {
 				writes.push({ expected, next });
 				return credentialStore.advanceCounter(id, expected, next);
 			},
+			claimUserHandle: (userId, candidate) =>
+				credentialStore.claimUserHandle(userId, candidate),
 		};
 		const { p, auth } = await enroll({ credentialStore: recording });
 		const a1 = await p.startAuthentication(USER.id);
@@ -890,20 +893,59 @@ describe("warden > WebAuthn user handle", () => {
 		expect(handle.toString("utf8")).not.toContain("example.com");
 	});
 
-	it("is stored with the passkey and reused for the account's next registration", async () => {
+	// Reading the handle off a stored passkey left it unset until the first
+	// registration finished: two ceremonies started for an account with no
+	// passkey (two tabs, or two replicas on one store) each minted their own,
+	// and both registrations succeeded under different handles.
+	it("is fixed for the account by its first ceremony, before any registration finishes", async () => {
 		const credentials = new MemoryWebauthnCredentialStore();
-		const p = provider({ credentialStore: credentials });
-		const first = await p.startRegistration(USER);
-		await p.finishRegistration(
-			first.state,
-			USER.id,
-			new FakeAuthenticator().register(first.options.challenge),
-		);
+		const tabA = provider({ credentialStore: credentials });
+		const tabB = provider({ credentialStore: credentials });
+		const [a, b] = await Promise.all([
+			tabA.startRegistration(USER),
+			tabB.startRegistration(USER),
+		]);
+		const [ra, rb] = await Promise.all([
+			tabA.finishRegistration(
+				a.state,
+				USER.id,
+				new FakeAuthenticator().register(a.options.challenge),
+			),
+			tabB.finishRegistration(
+				b.state,
+				USER.id,
+				new FakeAuthenticator().register(b.options.challenge),
+			),
+		]);
 
-		const [stored] = await credentials.findByUser(USER.id);
-		expect(stored?.userHandle).toBe(first.options.user.id);
-		const second = await p.startRegistration(USER);
-		expect(second.options.user.id).toBe(first.options.user.id);
+		expect(ra.verified).toBe(true);
+		expect(rb.verified).toBe(true);
+		expect(await credentials.findByUser(USER.id)).toHaveLength(2);
+		expect(b.options.user.id).toBe(a.options.user.id);
+		const later = await tabA.startRegistration(USER);
+		expect(later.options.user.id).toBe(a.options.user.id);
+	});
+
+	it("is refused at boot from a store that cannot fix it", () => {
+		const memory = new MemoryWebauthnCredentialStore();
+		const legacy = {
+			save: (passkey: StoredPasskey) => memory.save(passkey),
+			findById: (id: string) => memory.findById(id),
+			findByUser: (userId: string) => memory.findByUser(userId),
+			advanceCounter: (id: string, expected: number, next: number) =>
+				memory.advanceCounter(id, expected, next),
+		};
+
+		expect(() =>
+			Reflect.construct(WebauthnProvider, [
+				{
+					rpName: "Fluveo",
+					rpID: RP_ID,
+					origin: ORIGIN,
+					credentialStore: legacy,
+				},
+			]),
+		).toThrow(/claimUserHandle/);
 	});
 
 	it("differs between accounts", async () => {
@@ -932,14 +974,12 @@ describe("warden > binding a WebAuthn ceremony to its user", () => {
 			kind: "registration",
 			challenge: "c",
 			userId: "alice",
-			userHandle: "h",
 		});
 
 		expect(await store.take("s")).toEqual({
 			kind: "registration",
 			challenge: "c",
 			userId: "alice",
-			userHandle: "h",
 		});
 	});
 
