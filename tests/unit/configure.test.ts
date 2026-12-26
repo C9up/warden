@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { configure } from "../../src/configure.js";
 
 interface RecordedFile {
@@ -99,6 +99,26 @@ describe("warden > configure", () => {
 		expect(state.files[0]?.content).toContain("default: 'jwt'");
 		expect(state.files[0]?.content).toContain("jwtGuard(");
 		expect(state.files[0]?.content).toContain("process.env.JWT_SECRET");
+	});
+
+	it("adds no JWT variable and announces no TODO when config/auth.ts exists", async () => {
+		const { state, codemods } = createFakeCodemods();
+		const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+		try {
+			await configure({
+				...codemods,
+				makeUsingStub: async () => ({
+					path: "config/auth.ts",
+					contents: "",
+					status: "skipped",
+				}),
+			});
+			expect(state.providers).toEqual(["@c9up/warden/provider"]);
+			expect(state.envVars).toEqual({});
+			expect(stderr).not.toHaveBeenCalled();
+		} finally {
+			stderr.mockRestore();
+		}
 	});
 
 	it("generates a fresh JWT_SECRET each invocation", async () => {

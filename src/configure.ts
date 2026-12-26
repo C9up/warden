@@ -14,17 +14,21 @@ interface Codemods {
 		stubPath: string,
 		state?: Record<string, string | number | boolean>,
 		options?: { force?: boolean },
-	): Promise<{ path: string; contents: string }>;
+	): Promise<{ path: string; contents: string; status?: string }>;
 }
 
 export async function configure(codemods: Codemods): Promise<void> {
-	const jwtSecret = randomBytes(32).toString("hex");
 	await codemods.addProvider("@c9up/warden/provider");
+	const config = await codemods.makeUsingStub(stubsRoot, "config/auth.stub");
+	// The config was already there and may use no JWT guard: neither the variables
+	// nor the TODOs of the generated one concern it. A ream that gives no status
+	// is older than the field.
+	if (config.status === "skipped") return;
+
 	await codemods.addEnvVars({
-		JWT_SECRET: jwtSecret,
+		JWT_SECRET: randomBytes(32).toString("hex"),
 		JWT_EXPIRY: "3600",
 	});
-	await codemods.makeUsingStub(stubsRoot, "config/auth.stub");
 	// Announce the TODOs on stderr so `ream add @c9up/warden` doesn't end
 	// with a quiet success that the user reads as "auth is wired". The
 	// generated config/auth.ts ships with `throw new Error('TODO ...')`
