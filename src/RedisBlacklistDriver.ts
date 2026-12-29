@@ -33,8 +33,7 @@ export interface RedisBlacklistConfig {
  * the first revocation check is not.
  */
 export type RedisClientSource =
-	| RedisLikeClient
-	| (() => RedisLikeClient | Promise<RedisLikeClient>);
+	RedisLikeClient | (() => RedisLikeClient | Promise<RedisLikeClient>);
 
 export class RedisBlacklistDriver implements BlacklistDriver {
 	readonly #source: RedisClientSource;

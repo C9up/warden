@@ -47,11 +47,7 @@ import type { SessionStore } from "./strategies/SessionStrategy.js";
  * it — warden declares the shape so it stays framework-agnostic.
  */
 type ResolvableToken =
-	| string
-	| symbol
-	| (abstract new (
-			...args: never[]
-	  ) => unknown);
+	string | symbol | (abstract new (...args: never[]) => unknown);
 
 /**
  * Per-request IoC resolver Ream exposes as `ctx.containerResolver` (Adonis

@@ -120,8 +120,7 @@ export interface AttemptRedisClient {
 
 /** A client, or a resolver for one — resolved on the first attempt. */
 export type AttemptRedisSource =
-	| AttemptRedisClient
-	| (() => Promise<AttemptRedisClient>);
+	AttemptRedisClient | (() => Promise<AttemptRedisClient>);
 
 /**
  * Shared across instances through Redis: `INCR`, then `EXPIRE` on the first

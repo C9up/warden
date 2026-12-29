@@ -60,9 +60,7 @@ export interface BouncerContext {
 
 /** A predicate's return — bool sugar or an explicit response, sync or async (D7). */
 export type AuthorizerResponse =
-	| boolean
-	| AuthorizationResponse
-	| Promise<boolean | AuthorizationResponse>;
+	boolean | AuthorizationResponse | Promise<boolean | AuthorizationResponse>;
 
 /** A `before`/`after` hook return — like {@link AuthorizerResponse} plus `undefined` (fall-through). */
 export type HookResponse =

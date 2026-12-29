@@ -364,9 +364,7 @@ export class MemoryWebauthnCredentialStore implements WebauthnCredentialStore {
 
 /** WebAuthn user-verification requirement (PIN / biometric). */
 export type UserVerificationRequirement =
-	| "required"
-	| "preferred"
-	| "discouraged";
+	"required" | "preferred" | "discouraged";
 
 export interface WebauthnConfig {
 	/** Human-readable relying-party name (your app). */

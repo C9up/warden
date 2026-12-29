@@ -161,10 +161,7 @@ export interface OtpStartResult {
 }
 
 export type OtpFailureReason =
-	| "not_found"
-	| "expired"
-	| "too_many_attempts"
-	| "mismatch";
+	"not_found" | "expired" | "too_many_attempts" | "mismatch";
 
 export interface OtpVerification {
 	ok: boolean;

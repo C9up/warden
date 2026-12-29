@@ -21,13 +21,7 @@ import {
 } from "node:crypto";
 
 export type CborValue =
-	| number
-	| string
-	| Buffer
-	| CborValue[]
-	| CborMap
-	| boolean
-	| null;
+	number | string | Buffer | CborValue[] | CborMap | boolean | null;
 export type CborMap = Map<number | string, CborValue>;
 
 export function base64urlToBuffer(s: string): Buffer {
